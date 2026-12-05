@@ -127,11 +127,12 @@ module testplate() {
   }
   translate([4,4,0]) {
     for (sx=[-1,1], sy=[-1,1])
-      translate([margin+esp_len/2+sx*esp_hole_dx/2, margin+esp_w/2+sy*esp_hole_dy/2, 2])
-        difference() { cylinder(d=6, h=4); translate([0,0,1]) cylinder(d=pilot_d, h=5); }
+      // posts start inside the plate (z=1.2, below the 1.4 engraved floor) so they are never floating
+      translate([margin+esp_len/2+sx*esp_hole_dx/2, margin+esp_w/2+sy*esp_hole_dy/2, 1.2])
+        difference() { cylinder(d=6, h=4.8); translate([0,0,1.8]) cylinder(d=pilot_d, h=5); }
     for (a=[cc_hole_a, cc_hole_b])
-      translate([cc_x0+a+4, cc_y0+cc_w/2, 2])
-        difference() { cylinder(d=6, h=4); translate([0,0,1]) cylinder(d=pilot_d, h=5); }
+      translate([cc_x0+a, cc_y0+cc_w/2, 1.2])
+        difference() { cylinder(d=6, h=4.8); translate([0,0,1.8]) cylinder(d=pilot_d, h=5); }
   }
 }
 
