@@ -13,17 +13,18 @@ tabs = false;
 // ---- ESP32 DevKit (from the seller's listing; verify with the test plate) ----
 esp_len    = 51.74;  // board length, USB-C connector overhangs the +X end
 esp_w      = 29;     // board width
-esp_hole_dx = 48;    // mounting hole spacing along the length (estimate)
-esp_hole_dy = 24.5;  // mounting hole spacing across the width (estimate)
-esp_hole_d  = 2.5;   // hole diameter (estimate)
+esp_hole_dx = 47.1;  // along the length: 47.2 and 47.0 in two reference models, 46.7 from my photos
+esp_hole_dy = 23.4;  // across the width: 23.2 and 23.6 in the reference models
+esp_hole_cx = 0;     // pattern is centred on the board in both reference models (my photo offset was perspective error)
+esp_hole_d  = 3.0;   // reference models use 2.6-2.8 mm pins in these holes
 usb_over   = 3.5;    // USB-C connector overhang past the board edge
 usb_w      = 10;     // cutout width for the USB-C plug
 usb_h      = 6;      // cutout height
 // ---- CC1101 module ----
-cc_len     = 24;     // board length, SMA connector extends past the -X end
+cc_len     = 28;      // board length, SMA connector extends past the -X end
 cc_w       = 15;
-cc_hole_a  = 6;      // hole centres measured from the SMA end of the board (estimates)
-cc_hole_b  = 14.3;
+cc_hole_x  = 8;      // two holes flank the SMA, this far in from the SMA end of the board (from photo)
+cc_hole_dy = 9.6;    // across the width: 9.5 from the seller dimension photo, 9.8 in the compact reference model
 cc_hole_d  = 3;
 sma_axis_z = 3.2;    // SMA centre height above the top face of the module board (estimate)
 sma_hole_d = 8;      // clearance hole for the SMA barrel
@@ -31,7 +32,10 @@ sma_hole_d = 8;      // clearance hole for the SMA barrel
 // ---- Case ----
 wall       = 2.4;
 floor_t    = 2.4;
-post_h     = 5;      // standoff height under both boards
+// The ESP32's pin headers hang DOWN under the board (plastic ~2.7 mm + pins ~6 mm = ~8.7 mm,
+// measured from a side photo), so its posts must be taller than that. The CC1101's header points up.
+esp_post_h = 10;     // standoff height under the ESP32
+cc_post_h  = 5;      // standoff height under the CC1101 (its pin tails are short)
 board_t    = 1.6;
 head_room  = 22;     // space above the boards for the jumper connectors and wires
 gap        = 11;     // space between the two boards for wire bends
@@ -43,7 +47,7 @@ boss_d     = 8;   // screw ear diameter
 // derived (inner cavity)
 in_x = margin + esp_len + usb_over + margin;     // USB-C pokes toward +X wall
 in_y = margin + esp_w + gap + cc_w + margin;
-in_z = post_h + board_t + head_room;
+in_z = max(esp_post_h, cc_post_h) + board_t + head_room;
 out_x = in_x + 2*wall;
 out_y = in_y + 2*wall;
 out_z = in_z + floor_t;
@@ -57,12 +61,12 @@ cc_y0  = margin + esp_w + gap;
 module posts() {
   // ESP32 posts at mounting holes
   for (sx=[-1,1], sy=[-1,1])
-    translate([esp_x0+esp_len/2+sx*esp_hole_dx/2, esp_y0+esp_w/2+sy*esp_hole_dy/2, 0])
-      difference() { cylinder(d=6, h=post_h); translate([0,0,1]) cylinder(d=pilot_d, h=post_h); }
+    translate([esp_x0+esp_len/2+esp_hole_cx+sx*esp_hole_dx/2, esp_y0+esp_w/2+sy*esp_hole_dy/2, 0])
+      difference() { cylinder(d=6, h=esp_post_h); translate([0,0,1]) cylinder(d=pilot_d, h=esp_post_h); }
   // CC1101 posts, on the board centreline
-  for (a=[cc_hole_a, cc_hole_b])
-    translate([cc_x0+a, cc_y0+cc_w/2, 0])
-      difference() { cylinder(d=6, h=post_h); translate([0,0,1]) cylinder(d=pilot_d, h=post_h); }
+  for (sy=[-1,1])
+    translate([cc_x0+cc_hole_x, cc_y0+cc_w/2+sy*cc_hole_dy/2, 0])
+      difference() { cylinder(d=6, h=cc_post_h); translate([0,0,1]) cylinder(d=pilot_d, h=cc_post_h); }
 }
 
 // Screw ears sit OUTSIDE the box corners so they never collide with the boards.
@@ -96,10 +100,10 @@ module base() {
     for (sx=[0,1], sy=[0,1])
       translate([ear_c(sx,sy)[0], ear_c(sx,sy)[1], in_z-10]) cylinder(d=2.5, h=11);
     // USB-C cutout in +X wall, aligned with the ESP32 board
-    translate([in_x-1, esp_y0+esp_w/2-usb_w/2, post_h+board_t-0.5])
+    translate([in_x-1, esp_y0+esp_w/2-usb_w/2, esp_post_h+board_t-0.5])
       cube([wall+2, usb_w, usb_h]);
     // SMA hole in -X wall, centred on the CC1101 board
-    translate([-wall-1, cc_y0+cc_w/2, post_h+board_t+sma_axis_z])
+    translate([-wall-1, cc_y0+cc_w/2, cc_post_h+board_t+sma_axis_z])
       rotate([0,90,0]) cylinder(d=sma_hole_d, h=wall+2);
   }
 }
@@ -128,10 +132,10 @@ module testplate() {
   translate([4,4,0]) {
     for (sx=[-1,1], sy=[-1,1])
       // posts start inside the plate (z=1.2, below the 1.4 engraved floor) so they are never floating
-      translate([margin+esp_len/2+sx*esp_hole_dx/2, margin+esp_w/2+sy*esp_hole_dy/2, 1.2])
+      translate([margin+esp_len/2+esp_hole_cx+sx*esp_hole_dx/2, margin+esp_w/2+sy*esp_hole_dy/2, 1.2])
         difference() { cylinder(d=6, h=4.8); translate([0,0,1.8]) cylinder(d=pilot_d, h=5); }
-    for (a=[cc_hole_a, cc_hole_b])
-      translate([cc_x0+a, cc_y0+cc_w/2, 1.2])
+    for (sy=[-1,1])
+      translate([cc_x0+cc_hole_x, cc_y0+cc_w/2+sy*cc_hole_dy/2, 1.2])
         difference() { cylinder(d=6, h=4.8); translate([0,0,1.8]) cylinder(d=pilot_d, h=5); }
   }
 }
