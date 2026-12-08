@@ -10,7 +10,9 @@ esphome:
       - delay: 500ms
       - cc1101.begin_rx
       - delay: 12s
-      - lambda: 'id(boot_done) = true;'   # ignore restored states at boot, never transmit them
+      - lambda: |-
+          id(rx).register_dumper(new FanRfDumper());
+          id(boot_done) = true;   // ignore restored states at boot, never transmit them
 
 esp32:
   board: esp32dev
@@ -20,6 +22,8 @@ wifi:
   password: !secret wifi_password
 
 logger:
+  logs:
+    remote.raw: WARN   # silence the raw dump, decoded frames are logged by 'fanrf'
 
 api:
   actions:
@@ -49,8 +53,9 @@ cc1101:
   filter_bandwidth: 812kHz
 
 remote_receiver:
+  id: rx
   pin: GPIO21         # GDO2
-  dump: []
+  dump: raw           # only here so the dumper table exists; the FanRfDumper below does the decoding
   tolerance: 25%
   filter: 100us
   idle: 8ms
@@ -74,6 +79,14 @@ globals:
     type: bool
     restore_value: true
     initial_value: 'false'
+  - id: rx_sync_until      # while now < this, state changes come from the remote and must not be re-transmitted
+    type: uint32_t
+    initial_value: '0'
+  - id: rx_last_bits
+    type: std::string
+  - id: rx_last_ms
+    type: uint32_t
+    initial_value: '0'
   - id: light_level
     type: float
     restore_value: true
@@ -102,6 +115,7 @@ script:
       bits: string
       repeats: int
     then:
+      - lambda: 'fanrf_tx_until() = millis() + 3600000;'   # deaf to our own frames while sending
       - remote_transmitter.transmit_raw:
           code: !lambda |-
             std::vector<int32_t> v;
@@ -114,6 +128,7 @@ script:
             return v;
           repeat:
             times: !lambda 'return repeats;'
+      - lambda: 'fanrf_tx_until() = millis() + 400;'
 
   # Send a non-speed function (light etc.) carrying the fan's current state bits
   - id: send_func
@@ -135,7 +150,7 @@ script:
     then:
       - if:
           condition:
-            lambda: 'return !id(boot_done);'
+            lambda: 'return !id(boot_done) || millis() < id(rx_sync_until);'
           then:
             - script.stop: set_light
       - if:
@@ -188,12 +203,51 @@ fan:
     on_state:
       - if:
           condition:
-            lambda: 'return id(boot_done);'
+            lambda: 'return id(boot_done) && millis() >= id(rx_sync_until);'
           then:
             - script.execute:
                 id: send_bits
                 bits: !lambda 'return fanrf_bits(fanrf_nibble(id(ceiling_fan)), fanrf_summer(id(ceiling_fan)), 0);'
                 repeats: 12
+
+interval:
+  # Follow the physical remote: every frame carries the fan's current state; func 4 toggles the light.
+  - interval: 100ms
+    then:
+      - lambda: |-
+          if (!id(boot_done) || !fanrf_rx_new()) return;
+          fanrf_rx_new() = false;
+          const std::string bits = fanrf_rx_bits();
+          uint32_t now = fanrf_rx_ms();
+          bool repeat = (bits == id(rx_last_bits)) && (now - id(rx_last_ms) < 250);   // a press repeats the same frame
+          id(rx_last_bits) = bits;
+          id(rx_last_ms) = now;
+          if (repeat) return;
+          FanRfFrame f = fanrf_parse(bits);
+          ESP_LOGI("fanrf", "remote: nibble=%d summer=%d func=%d", f.nib, f.summer, f.func);
+          id(rx_sync_until) = millis() + 1500;
+          auto call = id(ceiling_fan).make_call();
+          if (f.nib == 0) {
+            call.set_state(false);
+          } else if (f.nib >= 11 && f.nib <= 13) {
+            call.set_state(true);
+            call.set_preset_mode(f.nib == 11 ? "Breeze 1" : f.nib == 12 ? "Breeze 2" : "Breeze 3");
+          } else if (f.nib >= 1 && f.nib <= 6) {
+            call.set_state(true);
+            call.set_speed(f.nib);
+          }
+          call.set_direction(f.summer ? esphome::fan::FanDirection::FORWARD : esphome::fan::FanDirection::REVERSE);
+          call.perform();
+          if (f.func == 4) {
+            id(light_on) = !id(light_on);
+            auto lc = id(fan_light).make_call();
+            lc.set_state(id(light_on));
+            if (id(light_on)) lc.set_brightness(id(light_level));
+            lc.perform();
+          } else if ((f.func == 2 || f.func == 3) && !id(light_on)) {
+            id(light_on) = true;
+            id(fan_light).make_call().set_state(true).perform();
+          }
 
 output:
   - platform: template
