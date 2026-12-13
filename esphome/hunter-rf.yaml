@@ -1,0 +1,323 @@
+# Living-room board: Hunter 99372 ceiling fan (3 speeds + light) driven over 434 MHz OOK.
+# The remote is stateless (every press of a button sends the same frame), so this device tracks the fan's state itself:
+#   fan button  = power toggle (the fan resumes its last speed)
+#   up / down   = one speed step
+#   light button = light toggle
+# It also listens for the real remote and follows its presses. See docs/hunter-99372-protocol.md.
+# Same wiring as fan-rf.yaml.
+esphome:
+  name: hunter-rf
+  includes:
+    - hunter.h
+  on_boot:
+    priority: -100
+    then:
+      - delay: 3s
+      - cc1101.reset
+      - delay: 500ms
+      - cc1101.begin_rx
+      - lambda: 'id(rx).register_dumper(new HunterDumper());'
+      - delay: 12s
+      # Show the remembered state in HA without transmitting anything
+      - lambda: |-
+          id(rx_sync_until) = millis() + 1500;
+          auto fc = id(hunter_fan).make_call();
+          fc.set_state(id(fan_on));
+          if (id(fan_on)) fc.set_speed(id(fan_speed));
+          fc.perform();
+          id(hunter_light).make_call().set_state(id(light_on)).perform();
+          id(boot_done) = true;
+
+esp32:
+  board: esp32dev
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+logger:
+  logs:
+    remote.raw: WARN   # silence the raw dump, decoded presses are logged by 'hunter'
+
+api:
+  actions:
+    # Debug helper: send_code(bits = full 65-bit string, repeats = frames)
+    - action: send_code
+      variables:
+        bits: string
+        repeats: int
+      then:
+        - script.execute:
+            id: tx_bits
+            bits: !lambda 'return bits;'
+            repeats: !lambda 'return repeats;'
+ota:
+  platform: esphome
+
+spi:
+  clk_pin: GPIO18
+  mosi_pin: GPIO23
+  miso_pin: GPIO19
+
+cc1101:
+  cs_pin: GPIO5
+  frequency: 433.92MHz
+  modulation_type: ASK/OOK
+  filter_bandwidth: 812kHz
+
+remote_receiver:
+  id: rx
+  pin: GPIO21         # GDO2
+  dump: raw           # only here so the dumper table exists; HunterDumper does the decoding
+  tolerance: 25%
+  filter: 100us
+  idle: 8ms
+  buffer_size: 4kb
+
+remote_transmitter:
+  pin: GPIO4          # GDO0
+  carrier_duty_percent: 100%
+  on_transmit:
+    then:
+      - cc1101.begin_tx
+  on_complete:
+    then:
+      - cc1101.begin_rx
+
+globals:
+  - id: boot_done
+    type: bool
+    initial_value: 'false'
+  - id: fan_on
+    type: bool
+    restore_value: true
+    initial_value: 'false'
+  - id: fan_speed        # 1-3, what we believe the fan is set to
+    type: int
+    restore_value: true
+    initial_value: '2'
+  - id: speed_known      # false after the fan powers on (it resumes an unknown speed) until we press Up to the top
+    type: bool
+    initial_value: 'false'
+  - id: light_on
+    type: bool
+    restore_value: true
+    initial_value: 'false'
+  - id: rx_sync_until    # while now < this, entity changes come from the remote and must not be re-transmitted
+    type: uint32_t
+    initial_value: '0'
+  - id: rx_seen_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: rx_last_button
+    type: int
+    initial_value: '0'
+  - id: rx_last_press_ms
+    type: uint32_t
+    initial_value: '0'
+
+script:
+  # One frame: 12 short marks (preamble), 5.3 ms gap, 65 PWM bits (1 = long mark + short space, 0 = short mark + long space),
+  # stop mark, then a gap to give a ~118 ms frame period like the real remote.
+  - id: tx_bits
+    mode: queued
+    max_runs: 20
+    parameters:
+      bits: string
+      repeats: int
+    then:
+      - lambda: 'hunter_tx_until() = millis() + 3600000;'   # deaf to our own frames while sending
+      - remote_transmitter.transmit_raw:
+          code: !lambda |-
+            std::vector<int32_t> v;
+            for (int i = 0; i < 11; i++) { v.push_back(447); v.push_back(-368); }
+            v.push_back(447);
+            v.push_back(-5296);
+            for (char c : bits) {
+              if (c == '1') { v.push_back(816); v.push_back(-395); }
+              else          { v.push_back(395); v.push_back(-816); }
+            }
+            v.push_back(395);
+            v.push_back(-25000);
+            return v;
+          repeat:
+            times: !lambda 'return repeats;'
+      - lambda: 'hunter_tx_until() = millis() + 500;'
+
+  # Press a button (22-bit tail) once and leave time for the fan to take it before the next press
+  - id: press_btn
+    mode: queued
+    max_runs: 20
+    parameters:
+      tail: string
+    then:
+      - lambda: 'ESP_LOGI("hunter", "press_btn %s", tail.c_str());'
+      - script.execute:
+          id: tx_bits
+          bits: !lambda 'return std::string(HUNTER_PREFIX) + tail;'
+          repeats: 3
+      - delay: 900ms
+
+  # Bring the fan to what the HA fan entity asks for
+  - id: apply_fan
+    mode: restart
+    then:
+      - lambda: 'ESP_LOGI("hunter", "apply_fan: want on=%d speed=%d, tracked on=%d speed=%d", id(hunter_fan).state, id(hunter_fan).speed, id(fan_on), id(fan_speed));'
+      - if:
+          condition:
+            lambda: 'return !id(hunter_fan).state;'
+          then:
+            - if:
+                condition:
+                  lambda: 'return id(fan_on);'
+                then:
+                  - script.execute: {id: press_btn, tail: !lambda 'return std::string(HUNTER_FAN);'}
+                  - lambda: 'id(fan_on) = false;'
+          else:
+            - if:
+                condition:
+                  lambda: 'return !id(fan_on);'
+                then:
+                  - script.execute: {id: press_btn, tail: !lambda 'return std::string(HUNTER_FAN);'}
+                  - lambda: |-
+                      id(fan_on) = true;
+                      id(speed_known) = false;
+                  - delay: 1500ms     # it resumes its last speed, which we cannot read
+            - if:
+                condition:
+                  lambda: 'return !id(speed_known);'
+                then:
+                  # Up at the top speed does nothing, so two presses always end at speed 3
+                  - script.execute: {id: press_btn, tail: !lambda 'return std::string(HUNTER_UP);'}
+                  - script.execute: {id: press_btn, tail: !lambda 'return std::string(HUNTER_UP);'}
+                  - lambda: |-
+                      id(fan_speed) = 3;
+                      id(speed_known) = true;
+            - while:
+                condition:
+                  lambda: |-
+                    int t = id(hunter_fan).speed;
+                    if (t < 1) t = 1;
+                    if (t > 3) t = 3;
+                    return id(fan_speed) != t;
+                then:
+                  - if:
+                      condition:
+                        lambda: 'return id(hunter_fan).speed > id(fan_speed);'
+                      then:
+                        - script.execute: {id: press_btn, tail: !lambda 'return std::string(HUNTER_UP);'}
+                        - lambda: 'id(fan_speed) += 1;'
+                      else:
+                        - script.execute: {id: press_btn, tail: !lambda 'return std::string(HUNTER_DOWN);'}
+                        - lambda: 'id(fan_speed) -= 1;'
+
+  - id: set_light
+    mode: restart
+    parameters:
+      want: bool
+    then:
+      - if:
+          condition:
+            lambda: 'return id(light_on) != want;'
+          then:
+            - script.execute: {id: press_btn, tail: !lambda 'return std::string(HUNTER_LIGHT);'}
+            - lambda: 'id(light_on) = want;'
+
+fan:
+  - platform: template
+    id: hunter_fan
+    name: "Living Room Fan"
+    speed_count: 3
+    restore_mode: NO_RESTORE
+    on_state:
+      - if:
+          condition:
+            lambda: 'return id(boot_done) && millis() >= id(rx_sync_until);'
+          then:
+            - script.execute: apply_fan
+
+output:
+  - platform: template
+    id: light_out
+    type: binary
+    write_action:
+      - if:
+          condition:
+            lambda: 'return id(boot_done) && millis() >= id(rx_sync_until);'
+          then:
+            - script.execute:
+                id: set_light
+                want: !lambda 'return state;'
+
+light:
+  - platform: binary
+    id: hunter_light
+    name: "Living Room Fan Light"
+    output: light_out
+    restore_mode: ALWAYS_OFF
+
+interval:
+  # Follow the physical remote: update the tracked state and the HA entities without transmitting.
+  - interval: 100ms
+    then:
+      - lambda: |-
+          if (!id(boot_done)) return;
+          int b = hunter_rx_button();
+          uint32_t now = hunter_rx_ms();
+          if (b == 0 || now == id(rx_seen_ms)) return;
+          id(rx_seen_ms) = now;
+          bool repeat = (b == id(rx_last_button)) && (now - id(rx_last_press_ms) < 250);   // a press repeats the same frame
+          id(rx_last_button) = b;
+          id(rx_last_press_ms) = now;
+          if (repeat) return;
+          ESP_LOGI("hunter", "remote button %d", b);
+          id(rx_sync_until) = millis() + 1500;
+          if (b == 1) {
+            id(light_on) = !id(light_on);
+            id(hunter_light).make_call().set_state(id(light_on)).perform();
+          } else {
+            if (b == 2) {
+              id(fan_on) = !id(fan_on);
+              id(speed_known) = false;   // powering on resumes an unknown speed
+            } else if (id(fan_on) && b == 3) {
+              if (id(speed_known) && id(fan_speed) < 3) id(fan_speed) += 1;
+            } else if (id(fan_on) && b == 4) {
+              if (id(speed_known) && id(fan_speed) == 1) { id(fan_on) = false; }   // Down at the lowest speed turns the fan off
+              else if (id(speed_known) && id(fan_speed) > 1) id(fan_speed) -= 1;
+            }
+            auto fc = id(hunter_fan).make_call();
+            fc.set_state(id(fan_on));
+            if (id(fan_on)) fc.set_speed(id(fan_speed));
+            fc.perform();
+          }
+
+button:
+  # Raw remote buttons, handy for debugging. Pressing these does not update the tracked state.
+  - platform: template
+    name: "Hunter Light"
+    on_press:
+      - script.execute: {id: tx_bits, bits: "10010110100100100000101001101000000000111001100000000110011111111", repeats: 3}
+  - platform: template
+    name: "Hunter Fan"
+    on_press:
+      - script.execute: {id: tx_bits, bits: "10010110100100100000101001101000000000111000000100011111111011100", repeats: 3}
+  - platform: template
+    name: "Hunter Up"
+    on_press:
+      - script.execute: {id: tx_bits, bits: "10010110100100100000101001101000000000111001000000001110111111110", repeats: 3}
+  - platform: template
+    name: "Hunter Down"
+    on_press:
+      - script.execute: {id: tx_bits, bits: "10010110100100100000101001101000000000111001000000010110111111101", repeats: 3}
+  # After the fan has been out of step (fan running): press Up twice to reach the top speed and tell the tracker
+  - platform: template
+    name: "Hunter Resync To Top Speed"
+    on_press:
+      - repeat:
+          count: 2
+          then:
+            - script.execute: {id: press_btn, tail: !lambda 'return std::string(HUNTER_UP);'}
+      - lambda: |-
+          id(fan_on) = true;
+          id(fan_speed) = 3;
+          id(speed_known) = true;
