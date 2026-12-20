@@ -195,7 +195,7 @@ fan:
     name: "Ceiling Fan"
     speed_count: 6
     has_direction: true
-    restore_mode: ALWAYS_OFF
+    restore_mode: RESTORE_DEFAULT_OFF   # a reboot must not forget a running fan: a light command carries the tracked speed and would switch it off
     preset_modes:
       - "Breeze 1"
       - "Breeze 2"
