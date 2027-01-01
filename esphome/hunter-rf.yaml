@@ -321,3 +321,20 @@ button:
           id(fan_on) = true;
           id(fan_speed) = 3;
           id(speed_known) = true;
+
+# Reboot diagnostics: why the board last restarted, and how long it has been up
+preferences:
+  flash_write_interval: 5s   # save restored state soon after a change, so a quick reboot does not bring back stale values
+
+debug:
+  update_interval: 60s
+
+text_sensor:
+  - platform: debug
+    reset_reason:
+      name: "Reset reason"
+
+sensor:
+  - platform: uptime
+    name: "Uptime"
+    entity_category: diagnostic
